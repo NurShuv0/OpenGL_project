@@ -149,15 +149,15 @@ class River:
 
             step = int(wavelength / config.RIVER_SAMPLES_PER_WAVE)
             prim.line_width(1.0 + depth)
-            glBegin(GL_LINE_STRIP)
+            coords, colors = [], []
             for x in range(0, config.WINDOW_WIDTH + step, step):
                 # y = A sin(kx - wt): a wave travelling in the +x direction
                 wave = math.sin(k * x - omega * t + row * 1.9)
                 # Alpha varies along the line so it looks broken, like water
                 patch = 0.5 + 0.5 * math.sin(x * 0.019 - t * 0.9 + row * 2.7)
-                prim.color(color, 0.04 + 0.30 * patch * patch)
-                glVertex2f(x, y + wave * amplitude)
-            glEnd()
+                colors.extend((*color, 0.04 + 0.30 * patch * patch))
+                coords.extend((x, y + wave * amplitude))
+            prim.draw_arrays(GL_LINE_STRIP, coords, colors)
 
     def _draw_highlights(self):
         t = self.env.time

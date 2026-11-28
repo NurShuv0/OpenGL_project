@@ -248,7 +248,7 @@ class Trees:
 
 
 class Rock:
-    """The big grey rock where the boy sits."""
+    """The big grey rock where the two of them sit."""
 
     def __init__(self, env):
         self.env = env
@@ -258,10 +258,9 @@ class Rock:
 
     def draw(self):
         shade = self.env.shade
-        cx = config.ROCK_CENTER_X
 
         prim.color((0.0, 0.0, 0.0), 0.28)           # soft shadow on the grass
-        prim.ellipse(cx + 8, 53, 148, 17)
+        prim.ellipse(*config.ROCK_SHADOW)
 
         prim.color(shade(config.ROCK_COLOR))
         prim.polygon(config.ROCK_OUTLINE)
@@ -271,10 +270,9 @@ class Rock:
         prim.polygon(config.ROCK_SIDE_FACE)
 
         # Cracks
-        prim.polyline(((470, 118), (488, 98), (482, 82), (496, 66)), width=1.5)
-        prim.polyline(((636, 104), (618, 86), (622, 70)), width=1.5)
+        for crack in config.ROCK_CRACKS:
+            prim.polyline(crack, width=1.5)
         # Moss
         prim.color(shade(config.ROCK_MOSS_COLOR))
-        for x, y, rx, ry in ((468, 70, 20, 8), (486, 61, 24, 9),
-                             (656, 66, 18, 7), (450, 92, 8, 13)):
+        for x, y, rx, ry in config.ROCK_MOSS:
             prim.ellipse(x, y, rx, ry)

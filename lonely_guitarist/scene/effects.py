@@ -1,6 +1,6 @@
 """
 effects.py - particle systems: fireflies, falling leaves, rain, music notes
-and the small "mood" symbols above the boy's head.
+and floating hearts.
 """
 
 import math
@@ -11,7 +11,6 @@ from OpenGL.GL import (
     glTranslatef, glVertex2f,
 )
 
-import algorithms
 import config
 import primitives as prim
 
@@ -213,232 +212,134 @@ def _draw_note_stem(double):
 
 
 class Note:
-    """
-    Life of a note:
-      floating -> (fades out)
-      floating -> bad (red, wobbling) -> broken into head + stem that fall
-    """
+    """A note floats up from the guitar, swaying, and fades out."""
 
-    def __init__(self, x, y, bad=False):
+    def __init__(self, x, y):
         self.x, self.y = x, y
-        # Drift out to one side, so the notes do not cover the boy's face
-        self.vx = random.choice((-1, 1))             * random.uniform(*config.NOTE_DRIFT_SPEED)
+        # Drift out to one side, so the notes do not cover the faces
+        if random.random() < config.NOTE_LEFT_CHANCE:
+            self.vx = -random.uniform(*config.NOTE_DRIFT_LEFT)
+        else:
+            self.vx = random.uniform(*config.NOTE_DRIFT_RIGHT)
         self.vy = config.NOTE_RISE_SPEED * random.uniform(0.8, 1.2)
         self.color = random.choice(config.NOTE_COLORS)
         self.double = random.random() < 0.3
         self.scale = random.uniform(0.85, 1.15)
         self.phase = random.uniform(0, 2 * math.pi)
         self.age = 0.0
-        self.bad = bad
-        self.bad_time = 0.0
-        self.done = False
+
+    @property
+    def alive(self):
+        return self.age < config.NOTE_LIFE
 
     def update(self, dt):
         self.age += dt
         self.phase += 3.0 * dt
-        if self.bad:
-            self.bad_time += dt
-            self.x += self.vx * 0.5 * dt
-            self.y += self.vy * 0.25 * dt
-        else:
-            self.x += (self.vx + math.sin(self.phase) * 22) * dt
-            self.y += self.vy * dt
-            if self.age >= config.NOTE_LIFE:
-                self.done = True
+        self.x += (self.vx + math.sin(self.phase) * 22) * dt
+        self.y += self.vy * dt
 
     def draw(self):
+        fade_in = prim.clamp(self.age * 5)
+        fade_out = prim.clamp((config.NOTE_LIFE - self.age)
+                              / (config.NOTE_LIFE * 0.5))
         glPushMatrix()
-        if self.bad:
-            # Distorted: shaking, tilting and stretching
-            glTranslatef(self.x + math.sin(self.bad_time * 55) * 4,
-                         self.y + math.cos(self.bad_time * 43) * 2, 0)
-            glRotatef(math.sin(self.bad_time * 31) * 28, 0, 0, 1)
-            glScalef(self.scale * (1.0 + 0.35 * math.sin(self.bad_time * 37)),
-                     self.scale * (1.0 - 0.25 * math.sin(self.bad_time * 29)), 1)
-            prim.color(config.NOTE_BAD_COLOR)
-        else:
-            glTranslatef(self.x, self.y, 0)
-            glRotatef(math.sin(self.phase) * 12, 0, 0, 1)
-            glScalef(self.scale, self.scale, 1)
-            fade_in = prim.clamp(self.age * 5)
-            fade_out = prim.clamp((config.NOTE_LIFE - self.age)
-                                  / (config.NOTE_LIFE * 0.5))
-            prim.color(self.color, fade_in * fade_out)
+        glTranslatef(self.x, self.y, 0)
+        glRotatef(math.sin(self.phase) * 12, 0, 0, 1)
+        glScalef(self.scale, self.scale, 1)
+        prim.color(self.color, fade_in * fade_out)
         _draw_note_head()
         _draw_note_stem(self.double)
         glPopMatrix()
 
 
-class NotePiece:
-    """Half of a broken note, falling under gravity until it hits the water."""
-
-    def __init__(self, x, y, is_head):
-        self.x, self.y = x, y
-        self.is_head = is_head
-        self.vx = random.uniform(-85, 85)
-        self.vy = random.uniform(20, 90)
-        self.angle = random.uniform(-30, 30)
-        self.spin = random.uniform(-260, 260)
-        # Pick a landing spot on the water below the piece
-        highest = min(config.WATER_LAND_MAX_Y, y - 15)
-        self.water_y = random.uniform(config.WATER_LAND_MIN_Y,
-                                      max(config.WATER_LAND_MIN_Y, highest))
-        self.done = False
-
-    def update(self, dt):
-        self.vy -= config.NOTE_GRAVITY * dt
-        self.x += self.vx * dt
-        self.y += self.vy * dt
-        self.angle += self.spin * dt
-
-    def landed(self):
-        return self.vy < 0 and self.y <= self.water_y
-
-    def draw(self):
-        glPushMatrix()
-        glTranslatef(self.x, self.y, 0)
-        glRotatef(self.angle, 0, 0, 1)
-        prim.color(config.NOTE_BAD_COLOR, 0.95)
-        if self.is_head:
-            _draw_note_head()
-        else:
-            # A snapped, zig-zag stem
-            prim.polyline(((-2, -10), (2, -3), (-2, 2), (1, 10), (7, 5)), width=2.5)
-        glPopMatrix()
-
-
 class MusicNotes:
-    def __init__(self, river):
-        self.river = river
+    def __init__(self):
         self.notes = []
-        self.pieces = []
 
     def spawn(self, x, y):
         self.notes.append(Note(x + random.uniform(-8, 8), y + random.uniform(-4, 8)))
 
-    def spoil(self, x, y):
-        """The harsh strum: all notes turn bad, and a few new ones burst out."""
-        for note in self.notes:
-            note.bad = True
-        for _ in range(config.NOTES_ON_MISTAKE):
-            side = random.choice((-1, 1))
-            note = Note(x + side * random.uniform(55, 120),
-                        y + random.uniform(15, 85), bad=True)
-            note.vx = side * random.uniform(40, 100)
-            self.notes.append(note)
-
     def update(self, dt):
         for note in self.notes:
             note.update(dt)
-            if note.bad and note.bad_time >= config.NOTE_WOBBLE_TIME:
-                note.done = True            # break it into two pieces
-                self.pieces.append(NotePiece(note.x, note.y, is_head=True))
-                self.pieces.append(NotePiece(note.x + 6, note.y + 14, is_head=False))
-        self.notes = [n for n in self.notes if not n.done]
-
-        for piece in self.pieces:
-            piece.update(dt)
-            if piece.landed():
-                piece.done = True
-                self.river.add_ripple(piece.x, piece.water_y, 0.9)
-        self.pieces = [p for p in self.pieces if not p.done]
+        self.notes = [n for n in self.notes if n.alive]
 
     def draw(self):
         for note in self.notes:
             note.draw()
-        for piece in self.pieces:
-            piece.draw()
 
 
 # ===========================================================================
-# Mood symbols: "!", "#@!" scribbles and the sigh puff
+# Hearts
 # ===========================================================================
-def _glyph_exclamation():
-    prim.capsule(0, 5, 0.8, 16, 2.4, 4.4)
-    prim.circle(0, -1, 2.2, segments=10)
+def _heart_outline():
+    """
+    A heart is two circles side by side plus a triangle pointing down. We trace
+    only their outer edge, so a fading heart has no darker overlapping parts.
+    """
+    radius, touch = 4.0, -40                # angle where the straight side starts
+    right = [(radius + radius * math.cos(math.radians(a)),
+              radius * math.sin(math.radians(a)))
+             for a in range(touch, 181, 20)]
+    left = [(-x, y) for x, y in reversed(right[:-1])]
+    return tuple(right + left + [(0.0, -9.0)])
 
 
-def _glyph_hash():
-    for x in (-3.5, 3.5):
-        prim.capsule(x - 1.5, -2, x + 1.5, 15, 2.2)
-    for y in (3, 10):
-        prim.capsule(-8, y, 8, y + 1, 2.2)
+HEART_OUTLINE = _heart_outline()
 
 
-def _glyph_at():
-    # The outer ring of "@" is drawn with the midpoint circle algorithm
-    algorithms.draw_midpoint_circle(0, 7, 10, point_size=3.0)
-    prim.circle(-1, 7, 3.6, segments=12)
-    prim.capsule(4, 11, 5, 3, 2.2)
-
-
-GLYPHS = {"!": _glyph_exclamation, "#": _glyph_hash, "@": _glyph_at}
-
-
-class Symbol:
-    def __init__(self, x, y, text):
+class Heart:
+    def __init__(self, x, y, vx=0.0, vy=0.0):
         self.x, self.y = x, y
-        self.text = text
-        self.age = 0.0
-        self.drift = random.uniform(-16, 16)
-
-    def draw(self):
-        progress = self.age / config.SYMBOL_LIFE
-        pop = prim.ease_in_out(self.age * 6)        # quick "pop in"
-        alpha = 1.0 - prim.ramp(progress, 0.55, 1.0)
-        spacing = 20
-        start = -spacing * (len(self.text) - 1) / 2
-        for i, char in enumerate(self.text):
-            glPushMatrix()
-            glTranslatef(self.x + start + i * spacing,
-                         self.y + math.sin(self.age * 11 + i * 2) * 3, 0)
-            glRotatef(math.sin(self.age * 14 + i) * 14, 0, 0, 1)
-            glScalef(pop, pop, 1)
-            prim.color(config.SYMBOL_COLOR, alpha)
-            GLYPHS[char]()
-            glPopMatrix()
-
-
-class Puff:
-    """A small cloud of breath: the sigh."""
-
-    def __init__(self, x, y):
-        self.x, self.y = x, y
+        self.vx, self.vy = vx, vy           # initial push (used by bursts)
+        self.color = random.choice(config.HEART_COLORS)
+        self.size = random.uniform(0.75, 1.25)
+        self.phase = random.uniform(0, 2 * math.pi)
+        self.life = config.HEART_LIFE * random.uniform(0.85, 1.15)
         self.age = 0.0
 
-    def draw(self):
-        progress = self.age / config.PUFF_LIFE
-        grow = 0.5 + progress
-        prim.color(config.PUFF_COLOR, 0.45 * (1.0 - progress))
-        for dx, dy, radius in ((0, 0, 7), (11, 3, 9), (22, -1, 6)):
-            prim.circle(self.x + dx * grow + 38 * progress,
-                        self.y + dy * grow - 6 * progress,
-                        radius * grow, segments=16)
-
-
-class MoodEffects:
-    def __init__(self):
-        self.symbols = []
-        self.puffs = []
-
-    def add_symbol(self, x, y, text):
-        self.symbols.append(Symbol(x, y, text))
-
-    def add_puff(self, x, y):
-        self.puffs.append(Puff(x, y))
+    @property
+    def alive(self):
+        return self.age < self.life
 
     def update(self, dt):
-        for symbol in self.symbols:
-            symbol.age += dt
-            symbol.x += symbol.drift * dt
-            symbol.y += 22 * dt
-        for puff in self.puffs:
-            puff.age += dt
-        self.symbols = [s for s in self.symbols if s.age < config.SYMBOL_LIFE]
-        self.puffs = [p for p in self.puffs if p.age < config.PUFF_LIFE]
+        self.age += dt
+        self.phase += 3.2 * dt
+        slow = math.exp(-2.2 * dt)          # the push dies away smoothly
+        self.vx *= slow
+        self.vy *= slow
+        self.x += (self.vx + math.sin(self.phase) * 14) * dt
+        self.y += (self.vy + config.HEART_RISE_SPEED) * dt
 
     def draw(self):
-        for puff in self.puffs:
-            puff.draw()
-        for symbol in self.symbols:
-            symbol.draw()
+        grow = 0.4 + 0.6 * prim.ease_in_out(self.age * 4)       # pops in
+        alpha = 0.95 * (1.0 - prim.ramp(self.age, self.life * 0.45, self.life))
+        glPushMatrix()
+        glTranslatef(self.x, self.y, 0)
+        glRotatef(math.sin(self.phase * 0.8) * 14, 0, 0, 1)
+        glScalef(self.size * grow, self.size * grow, 1)
+        prim.color(self.color, alpha)
+        prim.filled_shape(HEART_OUTLINE)
+        glPopMatrix()
+
+
+class Hearts:
+    def __init__(self):
+        self.hearts = []
+
+    def burst(self, x, y):
+        """H key: many hearts thrown outwards in all upward directions."""
+        for _ in range(config.HEART_BURST_COUNT):
+            angle = random.uniform(-0.15, 1.15) * math.pi
+            speed = random.uniform(*config.HEART_BURST_SPEED)
+            self.hearts.append(Heart(x, y, math.cos(angle) * speed,
+                                     math.sin(angle) * speed))
+
+    def update(self, dt):
+        for heart in self.hearts:
+            heart.update(dt)
+        self.hearts = [h for h in self.hearts if h.alive]
+
+    def draw(self):
+        for heart in self.hearts:
+            heart.draw()

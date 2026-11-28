@@ -1,18 +1,20 @@
 """
-boy.py - the main character: a hierarchical model plus an animation state
-machine.
+boy.py - the guitarist: a hierarchical model plus the animation state machine
+that both characters follow.
 
 HOW THE ANIMATION WORKS
 -----------------------
-1. A "pose" is a dictionary of numbers: joint angles, head tilt, eyebrow angle,
-   mouth curve and so on.
+1. A "pose" is a dictionary of numbers: hand positions, head tilt, smile,
+   how closed the eyes are and so on.
 2. Each state has a function that returns the TARGET pose at time t.
 3. When the state changes we remember the current pose. For a short "blend
    time" the drawn pose is
 
         pose = lerp(remembered_pose, target_pose(t), ease_in_out(t / blend))
 
-   so the character always moves smoothly, even when the F key interrupts him.
+   so the character always moves smoothly.
+4. The states repeat: PLAYING -> SOFT PAUSE -> PLAYING.
+   The girl (girl.py) reads self.state and self.state_time to stay in step.
 
 HOW THE MODEL IS BUILT (matrix stack)
 -------------------------------------
@@ -28,38 +30,34 @@ HOW THE MODEL IS BUILT (matrix stack)
 import math
 
 from OpenGL.GL import (
-    glPopMatrix, glPushMatrix, glRotatef, glScalef, glTranslatef,
+    GL_TRIANGLE_STRIP, glBegin, glEnd, glPopMatrix, glPushMatrix, glRotatef,
+    glScalef, glTranslatef, glVertex2f,
 )
 
 import algorithms
 import config
 import primitives as prim
+from scene import face
 
 # Shorter names for the states
 PLAYING = config.STATE_PLAYING
-MISTAKE = config.STATE_MISTAKE
-FRUSTRATED = config.STATE_FRUSTRATED
-SIGH = config.STATE_SIGH
-TRY_AGAIN = config.STATE_TRY_AGAIN
+PAUSE = config.STATE_PAUSE
 
 RIGHT = "right"     # his right (strumming) arm, on the viewer's left
 LEFT = "left"       # his left (fretting) arm, on the viewer's right
 
 NEUTRAL_POSE = {
-    "lean": 0.0,            # torso rotation in degrees
-    "slump": 0.0,           # 0 upright, 1 shoulders fully dropped
-    "head_tilt": 0.0,       # degrees
-    "head_drop": 0.0,       # 0 up, 1 hanging forward
+    "lean": -2.0,           # torso rotation in degrees
+    "head_tilt": -3.0,      # degrees (positive: towards the girl)
     "head_bob": 0.0,        # vertical offset
-    "face_turn": 0.0,       # -1 looking left .. +1 looking right (river)
-    "look": 0.0,            # pupil direction, -1 .. +1
-    "brow": 0.0,            # -1 sad .. 0 relaxed .. +1 furrowed
-    "mouth": 0.2,           # -1 frown .. +1 smile
+    "face_turn": -0.1,      # -1 looking left (her) .. +1 right (the river)
+    "look": -0.2,           # pupil direction, -1 .. +1
+    "brow": 0.5,            # 0 relaxed .. 1 raised
+    "smile": 0.8,
     "mouth_open": 0.0,
-    "eye_open": 1.0,
-    "ruffle": 0.0,          # how messed up the hair is
-    "r_upper": 245.0, "r_fore": 100.0,      # right arm joint angles
-    "l_upper": -70.0, "l_fore": 100.0,      # left arm joint angles
+    "joy": 0.0,             # 1 = eyes closed in happy curves
+    "r_x": 0.0, "r_y": 30.0,        # right hand, in torso coordinates
+    "l_x": 68.0, "l_y": 52.0,       # left hand
     "strings": 0.0,         # string vibration strength
 }
 
@@ -67,83 +65,24 @@ NEUTRAL_POSE = {
 # ===========================================================================
 # Geometry helpers
 # ===========================================================================
-def solve_arm(arm, hand_x, hand_y, slump):
-    """
-    Two-bone inverse kinematics: find the shoulder and elbow angles that put
-    the hand on (hand_x, hand_y), given in torso coordinates.
-
-    The shoulder, elbow and hand form a triangle with known side lengths, so
-    the law of cosines gives the angle at the shoulder.
-    """
-    side = -1 if arm == RIGHT else 1
-    shoulder_x = side * config.SHOULDER_X
-    shoulder_y = config.SHOULDER_Y - slump * config.SLUMP_DEPTH
-    dx, dy = hand_x - shoulder_x, hand_y - shoulder_y
-    a, b = config.UPPER_ARM, config.FOREARM
-    # Keep the target within reach
-    distance = prim.clamp(math.hypot(dx, dy), abs(a - b) + 0.5, a + b - 0.5)
-    direction = math.degrees(math.atan2(dy, dx))
-    inner = math.degrees(math.acos(
-        prim.clamp((a * a + distance * distance - b * b) / (2 * a * distance),
-                   -1.0, 1.0)))
-
-    # `bend` chooses which of the two mirror solutions we want: the one with
-    # the elbow pointing away from the body.
-    if arm == RIGHT:
-        bend = 1 if dy > 20 else -1             # raised hand / lowered hand
-    else:
-        bend = -1
-    upper = direction + bend * inner
-
-    elbow_x = shoulder_x + a * math.cos(math.radians(upper))
-    elbow_y = shoulder_y + a * math.sin(math.radians(upper))
-    reach_x = shoulder_x + distance * math.cos(math.radians(direction))
-    reach_y = shoulder_y + distance * math.sin(math.radians(direction))
-    fore = math.degrees(math.atan2(reach_y - elbow_y, reach_x - elbow_x)) - upper
-    fore = (fore + 180.0) % 360.0 - 180.0       # relative angle in -180..180
-
-    # Keep each shoulder angle in a continuous range, so that interpolating
-    # between poses swings the arm around the outside of the body.
-    if arm == RIGHT:
-        upper %= 360.0
-    else:
-        upper = (upper + 180.0) % 360.0 - 180.0
-    return upper, fore
-
-
 def guitar_to_torso(x, y):
     """Convert a point on the guitar into torso coordinates."""
     rx, ry = prim.rotate_point(x, y, config.GUITAR_ANGLE)
     return rx + config.GUITAR_POS[0], ry + config.GUITAR_POS[1]
 
 
-def head_to_torso(pose, x, y):
-    """Convert a point relative to the head centre into torso coordinates."""
-    local_y = config.HEAD_OFFSET + pose["head_bob"] - 11 * pose["head_drop"] + y
-    rx, ry = prim.rotate_point(x, local_y, pose["head_tilt"])
-    neck_y = config.TORSO_HEIGHT - pose["slump"] * config.SLUMP_DEPTH
-    return rx, ry + neck_y
-
-
-def blend_poses(a, b, t):
-    return {key: prim.lerp(a[key], b[key], t) for key in b}
-
-
 # ===========================================================================
 # The character
 # ===========================================================================
 class Boy:
-    def __init__(self, env, notes, mood):
+    def __init__(self, env, notes):
         self.env = env
         self.notes = notes          # MusicNotes particle system
-        self.mood = mood            # symbols and sigh puffs
         self.time = 0.0
         self.state = PLAYING
         self.state_time = 0.0
-        self.frustration_count = 0  # alternates hair rubbing and forehead slap
         self.note_timer = 0.3
-        self.pose = dict(NEUTRAL_POSE)
-        self.entry_pose = dict(NEUTRAL_POSE)
+        self.blinker = face.Blinker()
         self.pose = self._target_pose(0.0)
         self.entry_pose = dict(self.pose)
 
@@ -154,65 +93,33 @@ class Boy:
         self.entry_pose = dict(self.pose)       # blend starts from here
         self.state = state
         self.state_time = 0.0
-        if state == FRUSTRATED:
-            self.frustration_count += 1
-
-    def force_frustrated(self):
-        """F key."""
-        if self.state != FRUSTRATED:
-            self.notes.spoil(*self._sound_hole_world())
-        self.change_state(FRUSTRATED)
-
-    @property
-    def slapping(self):
-        """Every second frustration is a forehead slap instead of a hair rub."""
-        return self.frustration_count % 2 == 0
 
     def update(self, dt):
         self.time += dt
+        self.blinker.update(dt)
         previous = self.state_time
         self.state_time += dt
 
         if self.state_time >= config.STATE_DURATIONS[self.state]:
-            order = config.STATE_ORDER
-            following = order[(order.index(self.state) + 1) % len(order)]
-            if self.state == TRY_AGAIN:
-                following = PLAYING
-            self.change_state(following)
+            self.change_state(config.STATE_NEXT[self.state])
             previous = 0.0
 
         target = self._target_pose(self.state_time)
         blend = prim.ease_in_out(self.state_time / config.STATE_BLEND[self.state])
-        self.pose = blend_poses(self.entry_pose, target, blend)
-        self._emit_events(previous, self.state_time, dt)
+        self.pose = prim.blend_poses(self.entry_pose, target, blend)
+        self._emit_notes(previous, self.state_time, dt)
 
-    def _emit_events(self, before, now, dt):
-        """Spawn particles at particular moments of a state."""
-        def crossed(moment):
-            return before < moment <= now
-
+    def _emit_notes(self, before, now, dt):
         if self.state == PLAYING:
             self.note_timer -= dt
             if self.note_timer <= 0:
                 self.note_timer = config.NOTE_SPAWN_INTERVAL
                 self.notes.spawn(*self._sound_hole_world())
-        elif self.state == MISTAKE:
-            if crossed(config.MISTAKE_HIT_TIME):
-                self.notes.spoil(*self._sound_hole_world())
-        elif self.state == FRUSTRATED:
-            head_x, head_y = self._head_world()
-            top = head_y + config.HEAD_RADIUS * config.BOY_SCALE
-            if crossed(config.EXCLAIM_TIME):
-                self.mood.add_symbol(head_x + 42, top + 4, "!")
-            if crossed(config.SCRIBBLE_TIME):
-                self.mood.add_symbol(head_x - 12, top + 22, "#@!")
-            if crossed(config.SLAP_HIT_TIME + 0.05):
-                self.mood.add_symbol(head_x + 36, top + 10,
-                                     "!!" if self.slapping else "!")
-        elif self.state == SIGH:
-            if crossed(config.SIGH_PUFF_TIME):
-                x, y = self._head_world()
-                self.mood.add_puff(x + 24, y - 14)
+        elif self.state == PAUSE:
+            # A few notes at the moment of the gentle final strum
+            if before < config.FINAL_STRUM_NOTES_TIME <= now:
+                for _ in range(config.FINAL_STRUM_NOTES):
+                    self.notes.spawn(*self._sound_hole_world())
 
     # -----------------------------------------------------------------------
     # World positions (the same transforms as draw(), done with maths)
@@ -226,8 +133,10 @@ class Boy:
         hole_x, hole_y, _ = config.GUITAR_SOUND_HOLE
         return self._torso_to_world(*guitar_to_torso(hole_x, hole_y))
 
-    def _head_world(self):
-        return self._torso_to_world(*head_to_torso(self.pose, 0, 0))
+    def head_world(self):
+        x, y = prim.rotate_point(
+            0, config.HEAD_OFFSET + self.pose["head_bob"], self.pose["head_tilt"])
+        return self._torso_to_world(x, y + config.TORSO_HEIGHT)
 
     # -----------------------------------------------------------------------
     # Target poses, one function per state
@@ -235,19 +144,15 @@ class Boy:
     def _target_pose(self, t):
         builders = {
             PLAYING: self._pose_playing,
-            MISTAKE: self._pose_mistake,
-            FRUSTRATED: self._pose_frustrated,
-            SIGH: self._pose_sigh,
-            TRY_AGAIN: self._pose_try_again,
+            PAUSE: self._pose_pause,
         }
         return builders[self.state](t, dict(NEUTRAL_POSE))
 
     @staticmethod
-    def _set_arm(pose, arm, point):
-        upper, fore = solve_arm(arm, point[0], point[1], pose["slump"])
-        prefix = "r" if arm == RIGHT else "l"
-        pose[prefix + "_upper"] = upper
-        pose[prefix + "_fore"] = fore
+    def _place_hands(pose, strum_point, neck_point):
+        """Both hands are given as points on the guitar."""
+        pose["r_x"], pose["r_y"] = guitar_to_torso(*strum_point)
+        pose["l_x"], pose["l_y"] = guitar_to_torso(*neck_point)
 
     def _pose_playing(self, t, p):
         beat = 2 * math.pi * config.STRUM_FREQUENCY
@@ -257,154 +162,48 @@ class Boy:
 
         p.update(
             lean=-2.0 + 1.8 * math.sin(t * 1.6),
-            head_tilt=-5.0 + 5.0 * math.sin(t * 1.3),
-            head_bob=2.0 * math.sin(beat * t),      # nodding with the beat
-            head_drop=0.15,
+            head_tilt=-4.0 + 5.0 * math.sin(beat * t / 4.0),
+            head_bob=config.HEAD_BOB * math.sin(beat * t),  # to the rhythm
             face_turn=-0.15 + 0.15 * math.sin(t * 0.9),
             look=-0.3,
-            mouth=0.55,
-            eye_open=0.55,
-            brow=-0.15,
+            # Every so often he closes his eyes happily
+            joy=prim.ramp(math.sin(t * config.JOY_SPEED), 0.45, 0.75),
             strings=1.0,
         )
-        self._set_arm(p, RIGHT, guitar_to_torso(
-            hole_x - 4 + 2.5 * strum, 3 + config.STRUM_REACH * strum))
-        self._set_arm(p, LEFT, guitar_to_torso(86 + 15 * slide, -5))
+        self._place_hands(p, (hole_x - 4 + 2.5 * strum,
+                              3 + config.STRUM_REACH * strum),
+                          (86 + 15 * slide, -5))
         return p
 
-    def _pose_mistake(self, t, p):
-        hit = config.MISTAKE_HIT_TIME
-        windup = prim.ramp(t, 0.0, hit - 0.1)
-        slam = prim.ramp(t, hit - 0.1, hit)
-        # Hand goes high, then slams far below the strings
-        hand_y = prim.lerp(prim.lerp(0.0, 29.0, windup), -27.0, slam)
-        shock = prim.ramp(t, hit, hit + 0.08)
-        jolt = math.sin((t - hit) * 40) * math.exp(-max(0.0, t - hit) * 6) * shock
+    def _pose_pause(self, t, p):
+        # One slow down-stroke, then the strings ring and die away
+        lift = prim.ramp(t, *config.FINAL_STRUM_LIFT)
+        sweep = prim.ramp(t, *config.FINAL_STRUM_SWEEP)
+        hand_y = prim.lerp(prim.lerp(4.0, 17.0, lift), -17.0, sweep)
+        since = max(0.0, t - config.FINAL_STRUM_SWEEP[0])
 
         p.update(
-            lean=-2.0 + 4.0 * shock,
-            head_tilt=-4.0 + 7.0 * jolt,
-            head_drop=0.1,
-            mouth=prim.lerp(0.4, -0.7, shock),
-            mouth_open=shock * 0.8,
-            eye_open=prim.lerp(0.6, 1.25, shock),
-            brow=prim.lerp(0.0, -0.8, shock),
-            strings=1.0 + 2.2 * shock * math.exp(-max(0.0, t - hit) * 2.5),
+            lean=-3.0,
+            head_tilt=-6.0,
+            face_turn=0.8,                  # looking out at the river
+            look=1.0,
+            brow=0.7,
+            smile=1.0,
+            mouth_open=0.2,
+            strings=1.4 * sweep * math.exp(-since * 1.8),
         )
-        self._set_arm(p, RIGHT, guitar_to_torso(
-            config.GUITAR_SOUND_HOLE[0] - 6, hand_y))
-        self._set_arm(p, LEFT, guitar_to_torso(92 + 3 * jolt, -5))
-        return p
-
-    def _pose_frustrated(self, t, p):
-        # Timeline: shake head -> head drops -> hand goes to the head
-        shake_envelope = prim.ramp(t, *config.SHAKE_IN)             * (1.0 - prim.ramp(t, *config.SHAKE_OUT))
-        shake = math.sin((t - config.SHAKE_IN[0]) * 2 * math.pi
-                         * config.SHAKE_FREQUENCY) * shake_envelope
-        drop = prim.ramp(t, *config.HEAD_DROP)
-
-        p.update(
-            lean=1.0 + 3.0 * drop,
-            slump=0.55 * drop,
-            face_turn=0.9 * shake,
-            head_tilt=7.0 * shake + 9.0 * drop,
-            head_drop=0.85 * drop,
-            look=0.0,
-            brow=1.0,
-            mouth=-1.0,
-            eye_open=prim.lerp(0.75, 0.12, prim.ramp(t, *config.EYES_SQUEEZE)),
-        )
-        self._set_arm(p, LEFT, guitar_to_torso(80, -7))
-
-        # Where the right hand rests before moving, and where it ends up
-        rest = guitar_to_torso(-8, -12)
-        self._set_arm(p, RIGHT, rest)
-        rest_angles = (p["r_upper"], p["r_fore"])
-
-        if self.slapping:
-            hit = config.SLAP_HIT_TIME
-            # Draw the hand back first (anticipation), then strike quickly
-            back = (-66.0, 92.0)
-            forehead = head_to_torso(p, -7, 9)
-            lift = prim.ramp(t, config.SLAP_LIFT_START, hit - 0.2)
-            strike = prim.ramp(t, hit - 0.13, hit)
-            self._set_arm(p, RIGHT, back)
-            lifted = (p["r_upper"], p["r_fore"])
-            self._set_arm(p, RIGHT, forehead)
-            struck = (p["r_upper"], p["r_fore"])
-            upper = prim.lerp(prim.lerp(rest_angles[0], lifted[0], lift),
-                              struck[0], strike)
-            fore = prim.lerp(prim.lerp(rest_angles[1], lifted[1], lift),
-                             struck[1], strike)
-            # The head is knocked back by the slap
-            knock = prim.ramp(t, hit - 0.02, hit + 0.06) \
-                * (1.0 - prim.ramp(t, hit + 0.1, hit + 0.5))
-            p["head_tilt"] -= 9.0 * knock
-            p["ruffle"] = 0.3 * prim.ramp(t, hit, hit + 0.2)
-        else:
-            reach = prim.ramp(t, *config.RUB_REACH)
-            rubbing = prim.ramp(t, *config.RUB_START)                 * (1.0 - prim.ramp(t, *config.RUB_STOP))
-            # Back and forth on the hair
-            scrub = math.sin(t * config.RUB_SPEED) * rubbing
-            hair = head_to_torso(p, -9 + 9 * scrub, 21 + 2 * abs(scrub))
-            self._set_arm(p, RIGHT, hair)
-            upper = prim.lerp(rest_angles[0], p["r_upper"], reach)
-            fore = prim.lerp(rest_angles[1], p["r_fore"], reach)
-            p["ruffle"] = prim.ramp(t, *config.HAIR_RUFFLE)
-            p["head_tilt"] += 3.0 * scrub
-
-        p["r_upper"], p["r_fore"] = upper, fore
-        return p
-
-    def _pose_sigh(self, t, p):
-        inhale = prim.ramp(t, *config.SIGH_INHALE)
-        exhale = prim.ramp(t, *config.SIGH_EXHALE)
-        gaze = prim.ramp(t, *config.SIGH_GAZE)      # turns to look at the river
-        breath = math.sin(t * 2.2) * 0.05
-
-        p.update(
-            # Shoulders rise while breathing in, then sink
-            slump=prim.lerp(prim.lerp(0.4, -0.35, inhale), 1.0 + breath, exhale),
-            lean=prim.lerp(0.0, -3.0, exhale),
-            head_drop=prim.lerp(0.35, 0.8, exhale) - 0.35 * gaze,
-            head_tilt=-9.0 * gaze,
-            face_turn=0.85 * gaze,
-            look=gaze,
-            brow=-0.75,
-            mouth=-0.45,
-            mouth_open=0.55 * exhale * (1.0 - gaze),
-            eye_open=prim.lerp(0.35, 0.62, gaze),
-            ruffle=0.7,
-        )
-        self._set_arm(p, RIGHT, guitar_to_torso(-6, -20))
-        self._set_arm(p, LEFT, guitar_to_torso(68, -9))
-        return p
-
-    def _pose_try_again(self, t, p):
-        ready = prim.ramp(t, *config.TRY_READY)
-        p.update(
-            lean=-2.0 * ready,
-            slump=prim.lerp(-0.25, 0.0, ready),     # chest up, deep breath
-            head_tilt=-5.0 * ready,
-            head_drop=0.15 * ready,
-            face_turn=-0.15 * ready,
-            look=prim.lerp(0.3, -0.3, ready),
-            brow=0.4 * (1.0 - ready) - 0.15 * ready,    # determined
-            mouth=prim.lerp(-0.05, 0.45, ready),
-            eye_open=prim.lerp(1.0, 0.7, ready),
-            ruffle=0.7 * (1.0 - ready),
-        )
-        hole_x = config.GUITAR_SOUND_HOLE[0]
-        self._set_arm(p, RIGHT, guitar_to_torso(hole_x - 4, 3))
-        self._set_arm(p, LEFT, guitar_to_torso(86, -5))
+        self._place_hands(p, (config.GUITAR_SOUND_HOLE[0] - 4, hand_y), (80, -5))
         return p
 
     # -----------------------------------------------------------------------
     # Drawing
     # -----------------------------------------------------------------------
+    def _shade(self, rgb):
+        """A body colour, lit by the current environment."""
+        return self.env.shade(rgb, config.CHARACTER_LIGHT_STRENGTH)
+
     def _c(self, rgb):
-        """Select a body colour, lit by the current environment."""
-        prim.color(self.env.shade(rgb, config.BOY_LIGHT_STRENGTH))
+        prim.color(self._shade(rgb))
 
     def draw(self):
         p = self.pose
@@ -414,7 +213,7 @@ class Boy:
 
         glPushMatrix()                                      # ---- torso
         glRotatef(p["lean"], 0, 0, 1)
-        self._draw_torso(p)
+        self._draw_torso()
         self._draw_head(p)
         glPopMatrix()
 
@@ -429,10 +228,9 @@ class Boy:
 
         glPopMatrix()
 
-    def _draw_torso(self, p):
-        drop = p["slump"] * config.SLUMP_DEPTH
-        shoulder = config.SHOULDER_Y - drop
-        neck = config.TORSO_HEIGHT - drop
+    def _draw_torso(self):
+        shoulder = config.SHOULDER_Y
+        neck = config.TORSO_HEIGHT
 
         # Hood lying behind the neck
         self._c(config.HOODIE_SHADE_COLOR)
@@ -454,112 +252,83 @@ class Boy:
 
     def _draw_head(self, p):
         r = config.HEAD_RADIUS
-        drop = p["slump"] * config.SLUMP_DEPTH
 
         glPushMatrix()                                      # ---- neck joint
-        glTranslatef(0, config.TORSO_HEIGHT - drop, 0)
+        glTranslatef(0, config.TORSO_HEIGHT, 0)
         glRotatef(p["head_tilt"], 0, 0, 1)
-        glTranslatef(0, config.HEAD_OFFSET + p["head_bob"]
-                     - 11 * p["head_drop"], 0)              # ---- head centre
+        glTranslatef(0, config.HEAD_OFFSET + p["head_bob"], 0)  # head centre
 
-        # Sliding the face features sideways and down fakes a 3D head turn
+        # Sliding the face features sideways fakes a 3D head turn
         fx = p["face_turn"] * 7.0
-        fy = -p["head_drop"] * 6.0
-        ruffle = p["ruffle"]
 
-        # Back of the hair
-        self._c(config.HAIR_COLOR)
-        prim.ellipse(-fx * 0.25, 4, r + 3.5, r + 3)
-
+        self._draw_hair_back()
         # Ears and face
         self._c(config.SKIN_SHADE_COLOR)
-        prim.circle(-r + 1 - fx * 0.3, -3 + fy * 0.4, 5.5)
-        prim.circle(r - 1 - fx * 0.3, -3 + fy * 0.4, 5.5)
+        prim.circle(-r + 1 - fx * 0.3, -3, 5.5)
+        prim.circle(r - 1 - fx * 0.3, -3, 5.5)
         self._c(config.SKIN_COLOR)
         prim.ellipse(0, -1, r - 1, r)
 
-        self._draw_face(p, fx, fy)
-        self._draw_hair(p, fx, fy, ruffle)
+        face.draw_face(self._shade, config.BOY_FACE, p,
+                       self.blinker.openness, fx, 0.0)
+        self._draw_hair(p, fx)
         glPopMatrix()
 
-    def _draw_face(self, p, fx, fy):
-        # Blink every few seconds
-        blink = 1.0
-        phase = self.time % config.BLINK_PERIOD
-        if phase < config.BLINK_DURATION:
-            half = config.BLINK_DURATION / 2        # close, then open again
-            blink = abs(phase - half) / half
-        openness = max(0.0, p["eye_open"] * blink)
-
-        for side in (-1, 1):
-            ex = side * 9.0 + fx
-            ey = -2.0 + fy
-            if openness > 0.2:
-                self._c(config.EYE_WHITE_COLOR)
-                prim.ellipse(ex, ey, 4.6, 3.8 * openness, segments=14)
-                self._c(config.EYE_COLOR)
-                prim.ellipse(ex + p["look"] * 1.9, ey - 0.3, 2.2,
-                             min(2.4, 3.2 * openness), segments=12)
-            else:                               # closed eye: a curved line
-                self._c(config.EYE_COLOR)
-                prim.polyline(((ex - 4.5, ey + 0.5), (ex, ey - 1.5),
-                               (ex + 4.5, ey + 0.5)), width=2.4)
-            # Eyebrow: when furrowed the inner end drops and the outer rises
-            inner_x, outer_x = ex - side * 4.5, ex + side * 5.5
-            brow_y = ey + 7.0 + (openness - 0.8) * 1.5
-            inner_y = brow_y - p["brow"] * 3.8
-            outer_y = brow_y + p["brow"] * 1.8
-            self._c(config.BROW_COLOR)
-            prim.capsule(inner_x, inner_y, outer_x, outer_y, 2.4, 1.8)
-
-        # Nose
-        self._c(config.SKIN_SHADE_COLOR)
-        prim.polyline(((fx * 1.15, -4 + fy), (fx * 1.3 + 1.8, -9 + fy),
-                       (fx * 1.15 - 0.5, -9.5 + fy)), width=2.0)
-
-        # Mouth: a parabola whose bend is the "mouth" value
-        mx, my = fx, -15.5 + fy * 0.8
-        self._c(config.MOUTH_COLOR)
-        if p["mouth_open"] > 0.12:
-            prim.ellipse(mx, my, 4.5, 1.0 + 4.0 * p["mouth_open"], segments=16)
-        else:
-            curve = []
-            for i in range(9):
-                u = i / 4.0 - 1.0                   # -1 .. +1 across the mouth
-                curve.append((mx + u * 7.0,
-                              my + p["mouth"] * 3.2 * (u * u - 0.5)))
-            prim.polyline(curve, width=2.6)
-
-    def _draw_hair(self, p, fx, fy, ruffle):
-        """Messy hair: a cap plus separate pointed locks."""
+    # -- hair: a textured crop with faded sides and a short quiff -----------
+    def _draw_hair_back(self):
+        """A thin layer of short hair around the upper half of the skull."""
         r = config.HEAD_RADIUS
-        hx = fx * 0.35
-        hy = fy * 0.55
-        wind = math.sin(self.time * 2.3) * 1.2 * self.env.wind()
+        self._c(config.HAIR_FADE_COLOR)
+        points = [((r + 0.8) * math.cos(math.radians(a)),
+                   -1 + (r + 1.8) * math.sin(math.radians(a)))
+                  for a in range(8, 173, 12)]
+        prim.polygon(points)
+
+    def _draw_fade(self):
+        """
+        The faded sides above the ears: the colour is almost transparent at
+        the bottom and solid higher up (OpenGL blends between the vertices).
+        """
+        r = config.HEAD_RADIUS
+        fade = self._shade(config.HAIR_FADE_COLOR)
+        for side in (-1, 1):
+            glBegin(GL_TRIANGLE_STRIP)
+            for angle in range(6, 61, 9):
+                c = math.cos(math.radians(angle)) * side
+                s = math.sin(math.radians(angle))
+                prim.color(fade, 0.55 + 0.45 * prim.ramp(angle, 6, 45))
+                glVertex2f((r + 0.8) * c, -1 + (r + 1.4) * s)
+                glVertex2f((r - 4.0) * c, -1 + (r - 2.8) * s)
+            glEnd()
+
+    def _draw_hair(self, p, fx):
+        """Base shape, then overlapping pointed strands, then highlights."""
+        wind = self.env.wind()
+
+        glPushMatrix()                      # follows the turn of the head
+        glTranslatef(fx * 0.3, 0, 0)
+        self._draw_fade()
 
         self._c(config.HAIR_COLOR)
-        prim.polygon(((-r - 1, 4 + hy), (-r + 3, 17), (-13, 26), (0, 29),
-                      (14, 26), (r - 2, 17), (r + 1, 4 + hy), (15, 12 + hy),
-                      (0, 14 + hy), (-15, 12 + hy)))
-        # Fringe falling over the forehead
-        fringe = (
-            ((-22, 15), (-8, 18), (-17 + hx, 3 + hy)),
-            ((-13, 18), (4, 20), (-5 + hx, 5 + hy)),
-            ((-2, 20), (14, 18), (8 + hx, 8 + hy)),
-            ((9, 20), (23, 12), (20 + hx, 4 + hy)),
-        )
-        for a, b, tip in fringe:
-            prim.triangle(a, b, tip)
-        # Locks sticking out on top; they stand up more after rubbing
-        locks = ((-19, 17, -31, 24), (-11, 24, -17, 35), (-1, 26, 3, 37),
-                 (9, 24, 18, 33), (18, 17, 30, 21))
-        for i, (bx, by, tx, ty) in enumerate(locks):
-            mess = ruffle * math.sin(i * 2.7 + 1.0) * 6.0
-            lift = 1.0 + 0.22 * ruffle
-            prim.triangle((bx - 6, by - 3), (bx + 6, by + 1),
-                          (tx * lift + mess + wind, ty * lift + abs(mess) * 0.5))
-        self._c(config.HAIR_LIGHT_COLOR)
-        prim.polyline(((-14, 21), (-6, 25), (4, 25)), width=2.2)
+        prim.filled_shape(prim.bezier_path(*config.HAIR_BASE_SHAPE))
+
+        shades = (config.HAIR_COLOR, config.HAIR_MID_COLOR,
+                  config.HAIR_LIGHT_COLOR)
+        for i, strand in enumerate(config.HAIR_STRANDS):
+            base, control, tip, width, shade = strand
+            # Tips sway with the wind and bounce behind the head bob
+            dx = math.sin(self.time * config.HAIR_SWAY_SPEED + i * 0.8) \
+                * config.HAIR_SWAY * wind
+            dy = -p["head_bob"] * config.HAIR_BOUNCE
+            moved_control = (control[0] + dx * 0.4, control[1] + dy * 0.4)
+            moved_tip = (tip[0] + dx, tip[1] + dy)
+            path = prim.bezier_curve(base, moved_control, moved_tip, 8)
+            if shade < 2:                   # dark edge separates the strands
+                self._c(config.HAIR_COLOR)
+                prim.ribbon(path, width + 2.2, 0.4)
+            self._c(shades[shade])
+            prim.ribbon(path, width if shade else width - 1.0, 0.2)
+        glPopMatrix()
 
     def _draw_legs(self):
         for (hip, knee, ankle), side in ((config.LEG_LEFT, -1),
@@ -655,32 +424,33 @@ class Boy:
         for i in range(count):
             base_y = (i - (count - 1) / 2.0) * config.STRING_SPACING
             swing = amplitude * math.sin(self.time * (47 + i * 6) + i * 1.7)
-            previous = (bridge, base_y)
-            for s in range(1, segments + 1):
-                u = s / segments
-                point = (prim.lerp(bridge, nut, u),
-                         base_y + swing * math.sin(math.pi * u))
-                algorithms.draw_midpoint_line(
-                    previous[0], previous[1], point[0], point[1],
-                    point_size=0.75 * config.BOY_SCALE,
-                    resolution=config.STRING_RESOLUTION)
-                previous = point
+            shape = [(prim.lerp(bridge, nut, s / segments),
+                      base_y + swing * math.sin(math.pi * s / segments))
+                     for s in range(segments + 1)]
+            algorithms.draw_midpoint_polyline(
+                shape, point_size=0.75 * config.BOY_SCALE,
+                resolution=config.STRING_RESOLUTION)
 
     def _draw_arm(self, p, arm):
         side = -1 if arm == RIGHT else 1
         prefix = "r" if arm == RIGHT else "l"
-        shoulder_y = config.SHOULDER_Y - p["slump"] * config.SLUMP_DEPTH
+        shoulder = (side * config.SHOULDER_X, config.SHOULDER_Y)
+        # Inverse kinematics: the joint angles that reach the hand position.
+        # bend = -1 keeps both elbows away from the body while playing.
+        upper, fore = prim.two_bone_angles(
+            shoulder, (p[prefix + "_x"], p[prefix + "_y"]),
+            config.UPPER_ARM, config.FOREARM, bend=-1)
 
         glPushMatrix()                                      # ---- shoulder
-        glTranslatef(side * config.SHOULDER_X, shoulder_y, 0)
-        glRotatef(p[prefix + "_upper"], 0, 0, 1)
+        glTranslatef(shoulder[0], shoulder[1], 0)
+        glRotatef(upper, 0, 0, 1)
         self._c(config.HOODIE_SHADE_COLOR)
         prim.capsule(0, 0, config.UPPER_ARM, 0, 20, 15)
         self._c(config.HOODIE_COLOR)
         prim.capsule(0, 0, config.UPPER_ARM, 0, 16, 11.5)
 
         glTranslatef(config.UPPER_ARM, 0, 0)                # ---- elbow
-        glRotatef(p[prefix + "_fore"], 0, 0, 1)
+        glRotatef(fore, 0, 0, 1)
         cuff = config.FOREARM - 9
         self._c(config.HOODIE_SHADE_COLOR)
         prim.capsule(0, 0, cuff, 0, 15.5, 12.5)

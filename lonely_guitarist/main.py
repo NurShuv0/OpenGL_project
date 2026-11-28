@@ -29,9 +29,11 @@ from OpenGL.GLU import gluOrtho2D                                # noqa: E402
 from OpenGL import GLUT                                          # noqa: E402
 
 import primitives as prim                                        # noqa: E402
+from scene.boats import Boats                                  # noqa: E402
 from scene.boy import Boy                                        # noqa: E402
+from scene.girl import Girl                                      # noqa: E402
 from scene.effects import (                                      # noqa: E402
-    FallingLeaves, Fireflies, MoodEffects, MusicNotes, Rain,
+    FallingLeaves, Fireflies, Hearts, MusicNotes, Rain,
 )
 from scene.landscape import (                                    # noqa: E402
     Grass, Ground, Mountains, Rock, Trees,
@@ -56,9 +58,10 @@ class Animation:
         moon = Moon(env, sky)
         river = River(env, moon)
         trees = Trees(env)
-        notes = MusicNotes(river)
-        mood = MoodEffects()
-        self.boy = Boy(env, notes, mood)
+        notes = MusicNotes()
+        self.hearts = Hearts()
+        self.boy = Boy(env, notes)
+        self.girl = Girl(env, self.boy)
 
         # The list order is the drawing order: back to front.
         self.objects = [
@@ -69,17 +72,19 @@ class Animation:
             Clouds(env, sky),
             Mountains(env),
             river,
+            Boats(env, river),
             Ground(env),
             Grass(env, config.GRASS_BACK_COUNT, y_range=(-3, 40),
                   height_range=(9, 20), seed=2, on_bank_edge=True),
             trees,
             Rock(env),
+            self.girl,
             self.boy,
             Grass(env, config.GRASS_FRONT_COUNT, y_range=(2, 48),
                   height_range=(16, 34), seed=8),
             FallingLeaves(env, trees, river),
             notes,
-            mood,
+            self.hearts,
             Rain(env, river),
             Fireflies(env),
         ]
@@ -183,8 +188,8 @@ class Animation:
             return False
         if key == b" ":
             self.paused = not self.paused
-        elif key in (b"f", b"F"):
-            self.boy.force_frustrated()
+        elif key in (b"h", b"H"):
+            self.hearts.burst(*self.girl.between_heads())
         elif key in (b"n", b"N"):
             self.env.toggle_night()
             self.update(0.0)            # refresh positions even while paused

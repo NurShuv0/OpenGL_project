@@ -6,7 +6,8 @@ next by looking at the sign of a "decision variable", so no sqrt, sin, cos or
 division is needed inside the loop.
 
 The *_points / *_spans functions are the algorithms themselves. The draw_*
-functions send the results to OpenGL (GL_POINTS or GL_QUADS).
+functions send the results to OpenGL (GL_POINTS or GL_QUADS). Points are sent
+together as one vertex array, which keeps the animation fast.
 
 `resolution` is the number of grid cells per world unit. It is 1 for ordinary
 pixel drawing. The guitar uses a finer grid, because it is scaled and rotated
@@ -130,10 +131,8 @@ def _plot(points, resolution, point_size):
     """Send integer grid points to OpenGL as GL_POINTS."""
     primitives.point_size(point_size)
     inverse = 1.0 / resolution
-    glBegin(GL_POINTS)
-    for x, y in points:
-        glVertex2f(x * inverse, y * inverse)
-    glEnd()
+    primitives.draw_arrays(
+        GL_POINTS, [value * inverse for point in points for value in point])
 
 
 def draw_midpoint_circle(cx, cy, radius, point_size=1.0, resolution=1.0):
@@ -159,8 +158,13 @@ def draw_filled_midpoint_circle(cx, cy, radius, resolution=1.0):
     glEnd()
 
 
-def draw_midpoint_line(x0, y0, x1, y1, point_size=1.0, resolution=1.0):
-    """Straight line."""
-    _plot(midpoint_line_points(round(x0 * resolution), round(y0 * resolution),
-                               round(x1 * resolution), round(y1 * resolution)),
-          resolution, point_size)
+def draw_midpoint_polyline(points, point_size=1.0, resolution=1.0):
+    """
+    Connected straight lines through the given points. Each piece is rasterised
+    with the midpoint line algorithm, then all of them are drawn together.
+    """
+    grid = [(round(x * resolution), round(y * resolution)) for x, y in points]
+    cells = []
+    for (x0, y0), (x1, y1) in zip(grid, grid[1:]):
+        cells.extend(midpoint_line_points(x0, y0, x1, y1))
+    _plot(cells, resolution, point_size)
