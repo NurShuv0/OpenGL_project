@@ -13,7 +13,6 @@ float meteorX = -1.0f, meteorY = 1.0f;
 
 void init() {
     glClearColor(0.01f, 0.01f, 0.05f, 1.0f); // Very dark blue night
-    // Initialize 100 stars and 50 fireflies with random positions
     for(int i=0; i<100; i++) 
         stars.push_back({(rand()%200)/100.0f-1, (rand()%100)/100.0f, (rand()%100)/100.0f, 0});
     for(int i=0; i<50; i++) 
